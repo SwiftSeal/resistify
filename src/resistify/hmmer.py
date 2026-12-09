@@ -11,12 +11,7 @@ logger = logging.getLogger(__name__)
 NLR_HMM_DB = Path(os.path.dirname(__file__)) / "data" / "nlr.hmm"
 RLP_HMM_DB = Path(os.path.dirname(__file__)) / "data" / "rlp.hmm"
 
-NLR_ACCESSION_DOMAINS = {
-    "PF05659": "RPW8",
-    "PF18052": "CC",
-    "PF01582": "TIR",
-    "PF13676": "TIR",
-    "PF00931": "NBARC",
+LRR_ACCESSION_DOMAINS = {
     "PF00560": "LRR",
     "PF07725": "LRR",
     # "PF12061": "LRR", R1
@@ -31,6 +26,15 @@ NLR_ACCESSION_DOMAINS = {
     "PF24758": "LRR",
     "PF25013": "LRR",
     "PF25019": "LRR",
+}
+
+NLR_ACCESSION_DOMAINS = {
+    "PF05659": "RPW8",
+    "PF18052": "CC",
+    "PF01582": "TIR",
+    "PF13676": "TIR",
+    "PF00931": "NBARC",
+    **LRR_ACCESSION_DOMAINS,
     "PF20160": "C-JID",
 }
 
@@ -62,6 +66,7 @@ RLP_ACCESSION_DOMAINS = {
     "PF00182": "GH19",
     "PF00188": "CAP",
     "PF16101": "PRIMA1",
+    **LRR_ACCESSION_DOMAINS,
 }
 
 ACCESSION_DOMAINS = {**NLR_ACCESSION_DOMAINS, **RLP_ACCESSION_DOMAINS}
@@ -145,9 +150,9 @@ def update_pfam_db(pfam_path: Path):
     ):
         for hmm in hmm_file:
             accession = hmm.accession.split(".")[0]
-            if accession in NLR_ACCESSION_DOMAINS.keys():
+            if accession in NLR_ACCESSION_DOMAINS:
                 hmm.write(nlr, binary=False)
-            elif accession in RLP_ACCESSION_DOMAINS.keys():
+            if accession in RLP_ACCESSION_DOMAINS:
                 hmm.write(rlp, binary=False)
 
 
