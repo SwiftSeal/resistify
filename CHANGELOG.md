@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### New features
+* Added `--retain` to `prr` mode; by default, proteins without PRR/LRR HMM domain hits are filtered out before TMBed prediction (~12× fewer sequences on whole proteomes).
+
+### Performance
+* Replaced `jackhmmer` subprocess calls in NLRexpress with direct single-threaded `pyhmmer.plan7` calls inside `ProcessPoolExecutor` workers, skipping the unused 2nd database search/MSA (~2.7× faster, byte-identical motif predictions, no external `hmmer` binary required, and avoids `pyhmmer.hmmer.jackhmmer` GIL/dispatcher bottlenecks).
+* Switched NLRexpress to residue-bounded longest-first (LPT) chunking to eliminate long-sequence tail stalls.
+* Accelerated TMBed on both CPU (~3.9×) and GPU (~2.5×): added dynamic token-budget batching (`--batch_size` now defaults to auto with CUDA OOM split-and-retry), replaced PyTorch's per-residue Viterbi loop with NumPy, enabled native `bfloat16` where hardware-supported (`cuda`/CPU oneDNN BF16) and `float16` on MPS, and capped PyTorch CPU inference to physical cores to avoid SMT thrashing.
+
+### Bug fixes & improvements
+* Added the 13 Pfam LRR HMM profiles to `rlp.hmm` (and fixed `update_pfam_db` writing shared accessions to both databases).
+* Skip FASTA sequences exceeding HMMER's 100,000 residue pipeline limit with a warning.
+
 ## [v2.5.0](https://github.com/SwiftSeal/resistify/releases/tag/v2.5.0) - 2026-12-09
 
 ### New features
