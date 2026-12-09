@@ -3,6 +3,7 @@ import torch
 import esm
 import tqdm.auto as tqdm
 from transformers import T5EncoderModel, T5Tokenizer
+from transformers.utils import logging as transformers_logging
 import torch.nn as nn
 import logging
 from pathlib import Path
@@ -10,6 +11,10 @@ from resistify.annotation import Protein
 from resistify.device import get_device
 
 logger = logging.getLogger(__name__)
+
+transformers_logging.set_verbosity_error()
+if not sys.stdout.isatty():
+    transformers_logging.disable_progress_bar()
 
 
 class TransposeX(nn.Module):
@@ -75,12 +80,14 @@ class CoCoNatPredictor:
 
     def _load_models(self):
         self.t5_tokenizer = T5Tokenizer.from_pretrained(
-            "Rostlab/prot_t5_xl_half_uniref50-enc", do_lower_case=False, legacy=True
+            "Rostlab/prot_t5_xl_half_uniref50-enc", do_lower_case=False
         )
         t5_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         self.t5_model = (
             T5EncoderModel.from_pretrained(
-                "Rostlab/prot_t5_xl_half_uniref50-enc", torch_dtype=t5_dtype
+                "Rostlab/prot_t5_xl_half_uniref50-enc",
+                dtype=t5_dtype,
+                tie_word_embeddings=False,
             )
             .to(self.device)
             .eval()
@@ -91,7 +98,7 @@ class CoCoNatPredictor:
         self.esm_batch_converter = self.esm_alphabet.get_batch_converter()
 
         model_path = Path(__file__).parent / "data" / "coconat.ckpt"
-        checkpoint = torch.load(model_path, map_location=self.device)
+        checkpoint = torch.load(model_path, map_location=self.device, weights_only=True)
         self.reg_model = MMModelLSTM().to(self.device).eval()
         self.reg_model.load_state_dict(checkpoint["state_dict"])
 
@@ -137,18 +144,22 @@ class CoCoNatPredictor:
 def predict_coils(
     proteins: dict[str, Protein], device: str, batch_size: int, threads: int
 ):
+    to_process = []
+    for p in proteins.values():
+        if p.nbarc_start and p.nbarc_start > 5:
+            seq = p.sequence[: p.nbarc_start - 1]
+            to_process.append((p.id, seq))
+
+    if not to_process:
+        logger.info("No sequences with N-terminal regions for CoCoNat prediction")
+        return
+
     logger.info("Running CoCoNat to predict coiled-coils")
 
     device = get_device(device)
 
     torch.set_num_threads(threads)
     predictor = CoCoNatPredictor(device=device)
-
-    to_process = []
-    for p in proteins.values():
-        if p.nbarc_start and p.nbarc_start > 5:
-            seq = p.sequence[: p.nbarc_start - 1]
-            to_process.append((p.id, seq))
 
     batches = [
         to_process[i : i + batch_size] for i in range(0, len(to_process), batch_size)

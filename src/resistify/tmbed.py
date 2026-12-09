@@ -5,16 +5,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import logging
-import warnings
 from tqdm.auto import tqdm
 from transformers import T5EncoderModel, T5Tokenizer
+from transformers.utils import logging as transformers_logging
 from resistify.annotation import Protein, Annotation
 from resistify.device import get_device
 
 logger = logging.getLogger(__name__)
 
-logging.getLogger("transformers").setLevel(logging.CRITICAL)
-warnings.filterwarnings("ignore", category=FutureWarning)
+transformers_logging.set_verbosity_error()
+if not sys.stdout.isatty():
+    transformers_logging.disable_progress_bar()
 
 PRED_MAP = {0: "B", 1: "b", 2: "H", 3: "h", 4: "S", 5: "i", 6: "o"}
 
@@ -166,7 +167,9 @@ class T5Encoder:
         )
         self.encoder_model = (
             T5EncoderModel.from_pretrained(
-                "Rostlab/prot_t5_xl_half_uniref50-enc", torch_dtype=dtype
+                "Rostlab/prot_t5_xl_half_uniref50-enc",
+                dtype=dtype,
+                tie_word_embeddings=False,
             )
             .to(self.device)
             .eval()
@@ -362,7 +365,9 @@ def load_models(device):
             os.path.dirname(__file__), "data", "tmbed_models", model_file
         )
         logger.debug(f"Loading model {file_path}")
-        model.load_state_dict(torch.load(file_path)["model"])
+        model.load_state_dict(
+            torch.load(file_path, map_location=device, weights_only=True)["model"]
+        )
 
         model = model.eval().to(device)
 
@@ -433,6 +438,8 @@ def tmbed(proteins: dict[str, Protein], device: str, batch_size: int, threads: i
 
 def _annotate_protein(protein):
     """Extracted annotation logic for readability."""
+    if not protein.transmembrane_predictions:
+        return
     for i, state in enumerate(protein.transmembrane_predictions):
         if i == 0:
             previous_state = state
