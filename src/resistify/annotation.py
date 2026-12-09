@@ -63,6 +63,7 @@ class Annotation:
     source: str | None = None
     accession: str | None = None
     score: float | None = None
+    passed: bool = True
 
     def __post_init__(self):
         if not (1 <= self.start <= self.end):
@@ -129,7 +130,11 @@ class Protein:
         Return the start position of the NBARC domain, if present.
         """
         for annotation in self.annotations:
-            if annotation.name == "NBARC" and annotation.type == "domain":
+            if (
+                annotation.name == "NBARC"
+                and annotation.type == "domain"
+                and annotation.passed
+            ):
                 return annotation.start
         return None
 
@@ -190,7 +195,7 @@ class Protein:
 
     def has_annotation(self, annotation_name: str) -> bool:
         for annotation in self.annotations:
-            if annotation.name == annotation_name:
+            if annotation.name == annotation_name and annotation.passed:
                 return True
         return False
 
@@ -271,13 +276,19 @@ class Protein:
         Merge overlapping or adjacent domain annotations of the same type.
         Add as new annotations.
         """
-        domain_types = set(a.name for a in self.annotations if a.type == "domain")
+        domain_types = set(
+            a.name for a in self.annotations if a.type == "domain" and a.passed
+        )
 
         # Add these last to avoid modifying the list while iterating
         merged_domains = []
 
         for domain_type in domain_types:
-            domain_annotations = [a for a in self.annotations if a.name == domain_type]
+            domain_annotations = [
+                a
+                for a in self.annotations
+                if a.name == domain_type and a.type == "domain" and a.passed
+            ]
 
             current_start, current_end = (
                 domain_annotations[0].start,
@@ -317,7 +328,9 @@ class Protein:
         """
         Uses available annotation data to classify NLRs according to structure.
         """
-        present_domains = {a.name for a in self.annotations if a.type == "domain"}
+        present_domains = {
+            a.name for a in self.annotations if a.type == "domain" and a.passed
+        }
         if "NBARC" in present_domains:
             nbarc_start = self.nbarc_start
             has_upstream_edvid = any(
@@ -356,11 +369,19 @@ class Protein:
         """
         return self.has_annotation("NBARC")
 
-    def is_rlp(self, minimum_extracellular_length=50):
+    def is_rlp(
+        self,
+        minimum_extracellular_length: int = 50,
+        minimum_tm_length: int = 0,
+        maximum_tm_length: int | None = None,
+        require_signal_peptide: bool = False,
+    ):
         tm_detected = False
-        n_terminal_length = 0
+        tm_length = 0
 
         for annotation in self.annotations:
+            if not annotation.passed:
+                continue
             # Immediately skip beta barrels or outward alpha helices
             if annotation.name in ["beta_inwards", "beta_outwards", "alpha_outwards"]:
                 return False
@@ -369,17 +390,26 @@ class Protein:
                 if tm_detected:
                     return False
                 tm_detected = True
-                n_terminal_length = annotation.start
+                tm_length = annotation.end - annotation.start + 1
 
         if not tm_detected:
             return False
 
-        # Use extracellular length threshold to filter out non-RLPs
-        if n_terminal_length < minimum_extracellular_length:
+        if require_signal_peptide and not self.has_annotation("signal_peptide"):
             return False
-        else:
-            self.type = "RLP"  # initially class as RLP, then reclass as RLK
-            return True
+
+        if tm_length < minimum_tm_length:
+            return False
+
+        if maximum_tm_length is not None and tm_length > maximum_tm_length:
+            return False
+
+        # Use extracellular length threshold to filter out non-RLPs
+        if self.extracellular_length < minimum_extracellular_length:
+            return False
+
+        self.type = "RLP"  # initially class as RLP, then reclass as RLK
+        return True
 
     def classify_rlp(self):
         """
@@ -388,13 +418,15 @@ class Protein:
         """
         # Get the positions of the transmembrane domain
         for annotation in self.annotations:
-            if annotation.name == "alpha_inwards":
+            if annotation.name == "alpha_inwards" and annotation.passed:
                 tm_end = annotation.end
                 tm_start = annotation.start
 
         # Iterate through extracellular annotations and use to set the classification. Motifs and other annotations will be picked up in this, but as long as they are not in the dictionary it doesn't really matter.
         external_domains = set()
         for annotation in self.annotations:
+            if not annotation.passed:
+                continue
             if annotation.name == "PKinase" and annotation.start > tm_end:
                 self.type = "RLK"
             if annotation.name in RLP_EXTERNAL_DOMAINS and annotation.end < tm_start:

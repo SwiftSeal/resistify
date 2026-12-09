@@ -57,6 +57,8 @@ and `Resistify` will identify and classify NLRs, and return some files:
 By default, `Resistify` will only return sequences with identifiable NB-ARC domains.
 If you wish to identify highly fragmented NLRs, you can use the `--retain` option which will predict and report NLR-associated motifs for all sequences.
 
+If you want to inspect near-miss HMM domain hits that fall below the Pfam gathering thresholds (for example, divergent RPW8 domains), you can pass `--report-all`. This reports all positive-scoring HMM domain hits in `annotations.tsv` with a `Passed` column (`True`/`False`), while keeping domain merging and classification based on Pfam gathering thresholds.
+
 If you want to increase the sensitivity of coiled-coil domain annotation, you can use the option `--coconat`.
 This will use [CoCoNat](https://doi.org/10.1093/bioinformatics/btad495) to predict coiled-coil domains.
 In practice, I wouldn't expect this mode to pick up on a significant number of missed CC domains, but it can pick up on cryptic CCs that do not have an identifiable EDVID motif.
@@ -93,6 +95,7 @@ and `Resistify` will identify and classify PRRs, and return some files:
 
 First, `Resistify` searches for domains associated with a [recently described classification system](https://doi.org/10.1016/j.molp.2024.02.014) for RLP/RLKs.
 Then, a re-implementation of [`TMbed`](https://github.com/BernhoferM/TMbed) is used to predict transmembrane domains - sequences with a single α-helix transmembrane domain and an extracellular domain of at least 50 amino acids are considered as RLPs.
+These TMbed filtering criteria can be adjusted with `--min-extracellular-length`, `--min-tm-length`, `--max-tm-length`, and `--require-signal-peptide`. You can also pass `--report-all` to include below-threshold HMM domain hits in `annotations.tsv`.
 Finally, `NLRexpress` is used to identify LRR domains.
 
 Sequences are classified as being either RLPs or RLKs depending on the presence of an internal kinase domain, and are classified according to their extracellular domain.
@@ -192,6 +195,7 @@ This file contains the coordinates of the domains identified by `Resistify`.
 | ZAR1     | LRR    | 676   | 808 | PF25019    | 31.39  | hmmer     |
 
 This file contains the raw annotations for each sequence, and the method which was used to identify them.
+When `--report-all` is enabled, an additional `Passed` column (`True`/`False`) is included indicating whether each hit passed the Pfam gathering threshold.
 
 ### plots.tar.gz
 

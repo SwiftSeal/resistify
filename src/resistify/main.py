@@ -9,12 +9,11 @@ from importlib.metadata import version as _version
 __version__ = _version("resistify")
 from resistify.parse_fasta import parse_fasta
 from resistify.output import save_results
-from resistify.hmmer import hmmsearch
+from resistify.hmmer import hmmsearch, NLR_HMM_DB, RLP_HMM_DB
 from resistify.nlrexpress import nlrexpress
 from resistify.coconat import predict_coils
 from resistify.tmbed import tmbed
 from resistify.download import download_models
-from resistify.hmmer import NLR_HMM_DB, RLP_HMM_DB
 from resistify.threads import get_threads
 
 logger = logging.getLogger(__name__)
@@ -71,8 +70,14 @@ def add_common_args(parser):
     parser.add_argument(
         "--duplicate_gap",
         help="Gap size (in amino acids) to consider merging duplicate annotations.",
-        default=100,
+        default=50,
         type=int,
+    )
+    parser.add_argument(
+        "--report-all",
+        help="Report all HMM domain hits in annotations.tsv, including those below Pfam gathering thresholds. Classification still uses gathering thresholds.",
+        action="store_true",
+        dest="report_all",
     )
     parser.add_argument(
         "--no-draw",
@@ -124,6 +129,29 @@ def parse_args():
         help="Identify and classify PRR resistance genes",
         formatter_class=parser.formatter_class,
     )
+    prr_parser.add_argument(
+        "--min-extracellular-length",
+        help="Minimum extracellular (N-terminal) length (in amino acids) required to retain a PRR.",
+        type=int,
+        default=50,
+    )
+    prr_parser.add_argument(
+        "--min-tm-length",
+        help="Minimum transmembrane helix length (in amino acids) required to retain a PRR.",
+        type=int,
+        default=0,
+    )
+    prr_parser.add_argument(
+        "--max-tm-length",
+        help="Maximum transmembrane helix length (in amino acids) allowed to retain a PRR.",
+        type=int,
+        default=None,
+    )
+    prr_parser.add_argument(
+        "--require-signal-peptide",
+        help="Require a predicted signal peptide to retain a PRR.",
+        action="store_true",
+    )
     add_common_args(prr_parser)
 
     subparsers.add_parser(
@@ -141,6 +169,10 @@ def main():
     level = logging.DEBUG if args.debug else logging.INFO
     FORMAT = "%(asctime)s %(levelname)s - %(message)s"
     logging.basicConfig(level=level, format=FORMAT, datefmt="[%X]")
+    if not args.debug:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
     logger.info(f"Welcome to Resistify {__version__}!")
     logger.info(f"Python version: {platform.python_version()}")
@@ -155,7 +187,9 @@ def main():
     proteins = parse_fasta(args.input)
 
     if args.command == "nlr":
-        proteins = hmmsearch(proteins, NLR_HMM_DB, threads=args.threads)
+        proteins = hmmsearch(
+            proteins, NLR_HMM_DB, threads=args.threads, report_all=args.report_all
+        )
 
         if not args.retain:
             proteins = {k: v for k, v in proteins.items() if v.is_nlr()}
@@ -170,24 +204,44 @@ def main():
 
         for protein in proteins.values():
             protein.annotate_lrr(lrr_gap=args.lrr_gap, lrr_length=args.lrr_length)
-            protein.merge_domains()
+            protein.merge_domains(gap=args.duplicate_gap)
             protein.classify_nlr()
 
     elif args.command == "prr":
-        proteins = hmmsearch(proteins, RLP_HMM_DB, threads=args.threads)
+        proteins = hmmsearch(
+            proteins, RLP_HMM_DB, threads=args.threads, report_all=args.report_all
+        )
         tmbed(proteins, args.device, args.batch_size, args.threads)
-        proteins = {k: v for k, v in proteins.items() if v.is_rlp()}
+        proteins = {
+            k: v
+            for k, v in proteins.items()
+            if v.is_rlp(
+                minimum_extracellular_length=args.min_extracellular_length,
+                minimum_tm_length=args.min_tm_length,
+                maximum_tm_length=args.max_tm_length,
+                require_signal_peptide=args.require_signal_peptide,
+            )
+        }
+        if len(proteins) == 0:
+            logger.warning("No PRRs were identified.")
+            sys.exit(0)
 
         nlrexpress(proteins, search_type="LxxLxL", threads=args.threads)
         for protein in proteins.values():
             protein.annotate_lrr(lrr_gap=args.lrr_gap, lrr_length=args.lrr_length)
-            protein.merge_domains()
+            protein.merge_domains(gap=args.duplicate_gap)
             protein.classify_rlp()
     else:
         logger.error("Invalid command. Use 'nlr' or 'prr'.")
         sys.exit(1)
 
-    save_results(proteins, args.outdir, command=args.command, draw=not args.no_draw)
+    save_results(
+        proteins,
+        args.outdir,
+        command=args.command,
+        draw=not args.no_draw,
+        report_all=args.report_all,
+    )
 
     logger.info("Thank you for using Resistify!")
     logger.info("If you used Resistify in your research, please cite the following:")
