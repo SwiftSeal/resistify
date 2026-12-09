@@ -51,9 +51,9 @@ def add_common_args(parser):
     )
     parser.add_argument(
         "--batch_size",
-        help="Batch size for CoCoNat and TMbed predictions. Adjust based on available GPU memory.",
+        help="Batch size for CoCoNat and TMbed predictions. Defaults to dynamic token-budget batching for TMbed and 1 for CoCoNat.",
         type=int,
-        default=1,
+        default=None,
     )
     parser.add_argument(
         "--lrr_gap",
@@ -128,6 +128,11 @@ def parse_args():
         "prr",
         help="Identify and classify PRR resistance genes",
         formatter_class=parser.formatter_class,
+    )
+    prr_parser.add_argument(
+        "--retain",
+        help="Proteins without PRR/LRR HMM domain hits will be retained for TMbed prediction.",
+        action="store_true",
     )
     prr_parser.add_argument(
         "--min-extracellular-length",
@@ -211,6 +216,21 @@ def main():
         proteins = hmmsearch(
             proteins, RLP_HMM_DB, threads=args.threads, report_all=args.report_all
         )
+        if not args.retain:
+            min_len = args.min_extracellular_length + max(args.min_tm_length, 5)
+            proteins = {
+                k: v
+                for k, v in proteins.items()
+                if v.length >= min_len
+                and any(a.source == "hmmer" and a.passed for a in v.annotations)
+            }
+            if len(proteins) == 0:
+                logger.warning("No PRR candidates were identified. Try --retain?")
+                sys.exit(0)
+            logger.info(
+                f"{len(proteins)} PRR candidates retained for TMbed prediction"
+            )
+
         tmbed(proteins, args.device, args.batch_size, args.threads)
         proteins = {
             k: v

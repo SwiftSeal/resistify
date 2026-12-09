@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 from resistify.annotation import Protein
 from resistify.device import get_device
+from resistify.threads import get_physical_threads
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +143,10 @@ class CoCoNatPredictor:
 
 
 def predict_coils(
-    proteins: dict[str, Protein], device: str, batch_size: int, threads: int
+    proteins: dict[str, Protein],
+    device: str,
+    batch_size: int | None,
+    threads: int,
 ):
     to_process = []
     for p in proteins.values():
@@ -157,8 +161,11 @@ def predict_coils(
     logger.info("Running CoCoNat to predict coiled-coils")
 
     device = get_device(device)
+    batch_size = batch_size or 1
 
-    torch.set_num_threads(threads)
+    torch.set_num_threads(
+        get_physical_threads(threads) if device == "cpu" else threads
+    )
     predictor = CoCoNatPredictor(device=device)
 
     batches = [

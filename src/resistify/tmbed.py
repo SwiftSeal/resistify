@@ -1,6 +1,7 @@
 import sys
 import os
 import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,6 +11,7 @@ from transformers import T5EncoderModel, T5Tokenizer
 from transformers.utils import logging as transformers_logging
 from resistify.annotation import Protein, Annotation
 from resistify.device import get_device
+from resistify.threads import get_physical_threads
 
 logger = logging.getLogger(__name__)
 
@@ -91,73 +93,82 @@ class Decoder(nn.Module):
         self.register_buffer("repeats", tensor=repeats)
         self.register_buffer("mapping", tensor=mapping)
 
-    def forward(self, emissions, mask):
-        mask = mask.transpose(0, 1).bool()
+        self._start_np = start_transitions.numpy()
+        self._trans_np = transitions.numpy()
+        self._end_np = end_transitions.numpy()
+        self._repeats_np = repeats.numpy()
+        self._map_np = mapping.numpy()
 
-        emissions = emissions.permute(2, 0, 1)
-        emissions = emissions.repeat_interleave(self.repeats, dim=2)
+    def forward(self, emissions: torch.Tensor, mask: torch.Tensor) -> np.ndarray:
+        """
+        Viterbi decode TMBed 5-class probabilities into 7-class topology state
+        indices using NumPy. Running this in NumPy avoids PyTorch OpenMP
+        thread-pool thrashing on tiny (B, 27, 27) per-residue tensors.
+        """
+        probs = emissions.numpy()
+        mask_bool = mask.numpy().astype(bool)
+        batch_size, _, seq_length = probs.shape
 
-        decoded = self._viterbi_decode(emissions, mask)
-        decoded = self.mapping[decoded]
-
-        return decoded
-
-    def _viterbi_decode(self, emissions, mask):
-        device = emissions.device
-
-        seq_length, batch_size, num_tags = emissions.shape
-
-        score = self.start_transitions + emissions[0]
-
-        history = torch.zeros(
-            (seq_length, batch_size, num_tags), dtype=torch.long, device=device
-        )
+        expanded = np.repeat(probs.transpose(2, 0, 1), self._repeats_np, axis=2)
+        score = self._start_np + expanded[0]
+        history = np.empty((seq_length, batch_size, 27), dtype=np.int32)
 
         for i in range(1, seq_length):
             next_score = (
-                self.transitions + score.unsqueeze(2) + emissions[i].unsqueeze(1)
+                self._trans_np[None, :, :]
+                + score[:, :, None]
+                + expanded[i][:, None, :]
             )
-
-            next_score, indices = next_score.max(dim=1)
-
-            score = torch.where(mask[i].unsqueeze(-1), next_score, score)
-
+            indices = next_score.argmax(axis=1)
+            best = np.take_along_axis(next_score, indices[:, None, :], axis=1)[:, 0, :]
+            m = mask_bool[:, i : i + 1]
+            score = np.where(m, best, score)
             history[i - 1] = indices
 
-        score = score + self.end_transitions
+        score = score + self._end_np
+        end_tag = score.argmax(axis=1)
+        seq_ends = mask_bool.sum(axis=1) - 1
 
-        _, end_tag = score.max(dim=1)
+        decoded = np.empty((batch_size, seq_length), dtype=np.int32)
+        for b in range(batch_size):
+            tag = int(end_tag[b])
+            seq_end = int(seq_ends[b])
+            decoded[b, seq_end] = tag
+            for i in range(seq_end - 1, -1, -1):
+                tag = int(history[i, b, tag])
+                decoded[b, i] = tag
+            if seq_end + 1 < seq_length:
+                decoded[b, seq_end + 1 :] = 0
 
-        seq_ends = mask.long().sum(dim=0) - 1
+        return self._map_np[decoded]
 
-        history = history.transpose(1, 0)
 
-        history.scatter_(
-            1,
-            seq_ends.view(-1, 1, 1).expand(-1, 1, num_tags),
-            end_tag.view(-1, 1, 1).expand(-1, 1, num_tags),
-        )
+def _cpu_supports_bf16() -> bool:
+    """
+    Query PyTorch/oneDNN's native cross-platform hardware BF16 ISA check
+    (AVX-512 BF16 / AMX-BF16 / ARMv8.6 BF16) so we only use CPU bfloat16 when
+    hardware acceleration is actually available.
+    """
+    mkldnn_bf16 = getattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported", None)
+    return bool(mkldnn_bf16 and mkldnn_bf16())
 
-        history = history.transpose(1, 0)
 
-        best_tags = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
-
-        best_tags_arr = torch.zeros(
-            (seq_length, batch_size), dtype=torch.long, device=device
-        )
-
-        for idx in range(seq_length - 1, -1, -1):
-            best_tags = torch.gather(history[idx], 1, best_tags)
-
-            best_tags_arr[idx] = best_tags.view(batch_size)
-
-        return best_tags_arr.transpose(0, 1)
+def _select_encoder_dtype(device: str) -> torch.dtype:
+    if device == "cuda":
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if device == "mps":
+        return torch.float16
+    if device == "cpu" and _cpu_supports_bf16():
+        return torch.bfloat16
+    return torch.float32
 
 
 class T5Encoder:
     def __init__(self, device: str):
         self.device = torch.device(device)
-        self._load_models(torch.float16 if device == "cuda" else torch.float32)
+        dtype = _select_encoder_dtype(device)
+        logger.info(f"Loading ProtT5 encoder on {device} ({dtype})")
+        self._load_models(dtype)
 
         self.aa_map = str.maketrans("BJOUZ", "XXXXX")
 
@@ -376,64 +387,137 @@ def load_models(device):
     return models
 
 
+@torch.inference_mode()
 def predict_sequences(models, embedding, mask):
     B, N, _ = embedding.shape
 
     num_models = len(models)
 
-    with torch.no_grad():
-        pred = torch.zeros((B, 5, N), device=embedding.device)
+    pred = torch.zeros((B, 5, N), device=embedding.device)
 
-        for model in models:
-            y = model(embedding, mask)
-            pred = pred + torch.softmax(y, dim=1)
+    for model in models:
+        y = model(embedding, mask)
+        pred = pred + torch.softmax(y, dim=1)
 
-        pred = pred / num_models
+    pred = pred / num_models
 
     return pred.detach()
 
 
-def tmbed(proteins: dict[str, Protein], device: str, batch_size: int, threads: int):
+def _make_batches(
+    protein_list: list[Protein],
+    batch_size: int | None,
+    max_tokens: int = 4000,
+) -> list[list[Protein]]:
+    """
+    Build batches of proteins for TMBed. When `batch_size` is None, dynamically
+    pack length-sorted proteins up to a `max_tokens` padded-token budget so
+    long sequences run solo without OOM while shorter proteins batch efficiently.
+    """
+    if batch_size is not None:
+        return [
+            protein_list[i : i + batch_size]
+            for i in range(0, len(protein_list), batch_size)
+        ]
+
+    batches: list[list[Protein]] = []
+    current: list[Protein] = []
+    max_len = 0
+
+    for protein in protein_list:
+        seq_len = len(protein.sequence)
+        new_max = max(max_len, seq_len)
+        if current and (len(current) + 1) * new_max > max_tokens:
+            batches.append(current)
+            current = [protein]
+            max_len = seq_len
+        else:
+            current.append(protein)
+            max_len = new_max
+
+    if current:
+        batches.append(current)
+
+    return batches
+
+
+def _run_batch(
+    batch: list[Protein],
+    encoder: T5Encoder,
+    models: list[Predictor],
+    decoder: Decoder,
+    device: str,
+):
+    batch_seqs = [p.sequence for p in batch]
+    embeddings, att_mask = encoder.embed(batch_seqs)
+    embeddings = embeddings.to(device=device, dtype=torch.float32)
+
+    mask = make_mask(embeddings, att_mask)
+    probabilities = predict_sequences(models, embeddings, mask)
+
+    predictions = decoder(probabilities.cpu(), mask.cpu())
+
+    for idx, protein in enumerate(batch):
+        seq_len = len(protein.sequence)
+        pred_seq = predictions[idx, :seq_len].tolist()
+
+        protein.transmembrane_predictions = "".join(PRED_MAP[x] for x in pred_seq)
+
+        _annotate_protein(protein)
+
+
+def tmbed(
+    proteins: dict[str, Protein],
+    device: str,
+    batch_size: int | None,
+    threads: int,
+):
+    if not proteins:
+        return
+
     logger.info("Predicting transmembrane domains with TMBed")
 
     device = get_device(device)
 
-    torch.set_num_threads(threads)
+    torch_threads = get_physical_threads(threads) if device == "cpu" else threads
+    torch.set_num_threads(torch_threads)
+    if device == "cpu" and torch_threads != threads:
+        logger.info(
+            f"Using {torch_threads} physical CPU cores for TMBed (from {threads} logical threads)"
+        )
 
     encoder = T5Encoder(device)
     decoder = Decoder()
     models = load_models(device)
 
     protein_list = list(proteins.values())
+    batches = _make_batches(protein_list, batch_size)
 
-    for i in tqdm(
-        range(0, len(protein_list), batch_size), disable=not sys.stdout.isatty()
-    ):
-        batch = protein_list[i : i + batch_size]
-        batch_seqs = [p.sequence for p in batch]
+    progress = tqdm(
+        total=len(protein_list), desc="TMBed", disable=not sys.stdout.isatty()
+    )
 
+    pending = list(batches)
+    idx = 0
+    while idx < len(pending):
+        batch = pending[idx]
+        idx += 1
         try:
-            embeddings, att_mask = encoder.embed(batch_seqs)
-            embeddings = embeddings.to(device=device, dtype=torch.float32)
-
-            mask = make_mask(embeddings, att_mask)
-            probabilities = predict_sequences(models, embeddings, mask)
-
-            predictions = decoder(probabilities.cpu(), mask.cpu()).byte()
-
-            for idx, protein in enumerate(batch):
-                seq_len = len(protein.sequence)
-                pred_seq = predictions[idx, :seq_len]
-
-                protein.transmembrane_predictions = "".join(
-                    PRED_MAP[int(x)] for x in pred_seq
-                )
-
-                _annotate_protein(protein)
-
+            _run_batch(batch, encoder, models, decoder, device)
+            progress.update(len(batch))
         except torch.cuda.OutOfMemoryError:
-            logger.error("GPU OOM for batch - try reducing batch_size")
-            raise
+            torch.cuda.empty_cache()
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                logger.warning(
+                    f"GPU OOM for batch of {len(batch)} sequences; splitting and retrying."
+                )
+                pending[idx:idx] = [batch[:mid], batch[mid:]]
+            else:
+                logger.error("GPU OOM for single sequence - sequence may exceed GPU memory")
+                raise
+
+    progress.close()
 
 
 def _annotate_protein(protein):
