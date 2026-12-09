@@ -32,6 +32,10 @@ def parse_fasta(file_path: Path, sort: bool = True) -> dict[str, Protein]:
         seq = seq.strip("*")
         seq = seq.strip(".")
 
+        if not seq:
+            logger.warning(f"{id} is empty and will be skipped.")
+            continue
+
         if "*" in seq or "." in seq:
             logger.warning(
                 f"{id} contains invalid * or . characters and will be skipped."

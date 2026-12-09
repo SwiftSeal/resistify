@@ -67,7 +67,12 @@ RLP_ACCESSION_DOMAINS = {
 ACCESSION_DOMAINS = {**NLR_ACCESSION_DOMAINS, **RLP_ACCESSION_DOMAINS}
 
 
-def hmmsearch(proteins: dict[str, Protein], database: Path, threads: int = 0):
+def hmmsearch(
+    proteins: dict[str, Protein],
+    database: Path,
+    threads: int = 0,
+    report_all: bool = False,
+):
     logger.info(f"Running hmmsearch against {database}")
     alphabet = pyhmmer.easel.Alphabet.amino()
     sequences = []
@@ -81,14 +86,15 @@ def hmmsearch(proteins: dict[str, Protein], database: Path, threads: int = 0):
             )
         )
 
+    search_kwargs: dict = {"Z": 45638612, "cpus": threads}
+    if report_all:
+        search_kwargs["T"] = 0.0
+        search_kwargs["domT"] = 0.0
+    else:
+        search_kwargs["bit_cutoffs"] = "gathering"
+
     with pyhmmer.plan7.HMMFile(database) as hmm_file:
-        for tophit in pyhmmer.hmmsearch(
-            hmm_file,
-            sequences,
-            bit_cutoffs="gathering",
-            Z=45638612,
-            cpus=threads,
-        ):
+        for tophit in pyhmmer.hmmsearch(hmm_file, sequences, **search_kwargs):
             if tophit.query.accession is None:
                 raise ValueError(f"Hit {tophit.query.name} has no accession")
             else:
@@ -98,10 +104,23 @@ def hmmsearch(proteins: dict[str, Protein], database: Path, threads: int = 0):
                 name = ACCESSION_DOMAINS[accession]
             except KeyError:
                 name = tophit.query.name
+
+            ga_cutoffs = (
+                tophit.query.cutoffs.gathering
+                if tophit.query.cutoffs.gathering_available()
+                else None
+            )
+
             for hit in tophit:
                 id = hit.name
-                # Can use included to only add high-scoring domain matches
-                for domain in hit.domains.included:
+                domains = hit.domains.reported if report_all else hit.domains.included
+                for domain in domains:
+                    if report_all and ga_cutoffs is not None:
+                        ga_seq, ga_dom = ga_cutoffs
+                        passed = hit.score >= ga_seq and domain.score >= ga_dom
+                    else:
+                        passed = True
+
                     proteins[id].add_annotation(
                         Annotation(
                             name,
@@ -111,6 +130,7 @@ def hmmsearch(proteins: dict[str, Protein], database: Path, threads: int = 0):
                             score=float(domain.score),
                             source="hmmer",
                             accession=accession,
+                            passed=passed,
                         )
                     )
     logger.info("hmmsearch completed")

@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import csv
 import logging
 import re
@@ -124,7 +125,11 @@ def draw_svg(protein: Protein, output_path: Path, command: str):
 
 
 def save_results(
-    proteins: dict[str, Protein], output_dir: Path, command: str, draw: bool = True
+    proteins: dict[str, Protein],
+    output_dir: Path,
+    command: str,
+    draw: bool = True,
+    report_all: bool = False,
 ):
     logger.info("Saving results")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -133,14 +138,26 @@ def save_results(
 
     classified_fasta_path = output_dir / f"{command}.fa"
 
-    with (
-        open(output_dir / "results.tsv", "w", newline="") as results_file,
-        open(output_dir / "annotations.tsv", "w", newline="") as annotations_file,
-        open(output_dir / "motifs.tsv", "w", newline="") as motifs_file,
-        open(output_dir / "domains.tsv", "w", newline="") as domains_file,
-        open(output_dir / "nbarc.fa", "w") as nbarc_fasta,
-        open(classified_fasta_path, "w") as classified_fasta,
-    ):
+    with ExitStack() as stack:
+        results_file = stack.enter_context(
+            open(output_dir / "results.tsv", "w", newline="")
+        )
+        annotations_file = stack.enter_context(
+            open(output_dir / "annotations.tsv", "w", newline="")
+        )
+        motifs_file = stack.enter_context(
+            open(output_dir / "motifs.tsv", "w", newline="")
+        )
+        domains_file = stack.enter_context(
+            open(output_dir / "domains.tsv", "w", newline="")
+        )
+        classified_fasta = stack.enter_context(open(classified_fasta_path, "w"))
+        nbarc_fasta = (
+            stack.enter_context(open(output_dir / "nbarc.fa", "w"))
+            if command == "nlr"
+            else None
+        )
+
         results = csv.writer(results_file, delimiter="\t")
         annotations = csv.writer(annotations_file, delimiter="\t")
         motifs = csv.writer(motifs_file, delimiter="\t")
@@ -173,9 +190,19 @@ def save_results(
                 ]
             )
 
-        annotations.writerow(
-            ["Sequence", "Domain", "Start", "End", "Accession", "Score", "Source"]
-        )
+        annotations_header = [
+            "Sequence",
+            "Domain",
+            "Start",
+            "End",
+            "Accession",
+            "Score",
+            "Source",
+        ]
+        if report_all:
+            annotations_header.append("Passed")
+        annotations.writerow(annotations_header)
+
         motifs.writerow(
             [
                 "Sequence",
@@ -219,19 +246,22 @@ def save_results(
 
             for annotation in protein.annotations:
                 if annotation.type == "domain" and annotation.source != "merged":
-                    annotations.writerow(
-                        [
-                            protein.id,
-                            annotation.name,
-                            annotation.start,
-                            annotation.end,
-                            annotation.accession,
-                            round(annotation.score, 2)
-                            if isinstance(annotation.score, float)
-                            else annotation.score,
-                            annotation.source,
-                        ]
-                    )
+                    if not report_all and not annotation.passed:
+                        continue
+                    row = [
+                        protein.id,
+                        annotation.name,
+                        annotation.start,
+                        annotation.end,
+                        annotation.accession,
+                        round(annotation.score, 2)
+                        if isinstance(annotation.score, float)
+                        else annotation.score,
+                        annotation.source,
+                    ]
+                    if report_all:
+                        row.append(annotation.passed)
+                    annotations.writerow(row)
                 elif annotation.type == "domain" and annotation.source == "merged":
                     domains.writerow(
                         [
@@ -257,16 +287,17 @@ def save_results(
                         ]
                     )
 
-            nbarc_domains = [
-                a
-                for a in protein.annotations
-                if a.name == "NBARC" and a.type == "domain" and a.source == "merged"
-            ]
-            for domain in nbarc_domains:
-                nbarc_fasta.write(f">{protein.id}_{domain.start}_{domain.end}\n")
-                nbarc_fasta.write(
-                    protein.sequence[domain.start - 1 : domain.end] + "\n"
-                )
+            if nbarc_fasta is not None:
+                nbarc_domains = [
+                    a
+                    for a in protein.annotations
+                    if a.name == "NBARC" and a.type == "domain" and a.source == "merged"
+                ]
+                for domain in nbarc_domains:
+                    nbarc_fasta.write(f">{protein.id}_{domain.start}_{domain.end}\n")
+                    nbarc_fasta.write(
+                        protein.sequence[domain.start - 1 : domain.end] + "\n"
+                    )
 
             if protein.classification is not None:
                 classified_fasta.write(f">{protein.id}\n{protein.sequence}\n")
