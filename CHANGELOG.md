@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [v2.5.0](https://github.com/SwiftSeal/resistify/releases/tag/v2.5.0) - 2026-12-09
+
+### New features
+* Added `--report-all` option to report all positive-scoring HMM domain hits in `annotations.tsv` (with a `Passed` column indicating whether each hit met the Pfam gathering threshold), while keeping domain merging and classification based on gathering thresholds.
+* Exposed PRR TMbed filtering options: `--min-extracellular-length`, `--min-tm-length`, `--max-tm-length`, and `--require-signal-peptide`.
+
+### Bug fixes & improvements
+* Wired `--duplicate_gap` into domain merging (default `50`) where it was previously ignored.
+* Fixed a 1-aa off-by-one in PRR extracellular length filtering so it matches the reported `Extracellular_Length`.
+* Stopped creating an empty `nbarc.fa` in `prr` mode and exit cleanly when no PRRs are identified.
+* Skip loading CoCoNat models when no sequences have eligible N-terminal regions (e.g. `--retain --coconat` on non-NLRs).
+* Skip empty FASTA sequences after trimming `*`/`.` characters.
+* Updated `transformers` / PyTorch calls (`dtype=`, `tie_word_embeddings=False`, `weights_only=True`), silenced noisy `transformers`/`httpx` logs and non-TTY weight-loading progress bars.
+* Cleaned up dependencies (`uv_build<0.12.0`, added `huggingface-hub`, removed unused `einops` and `tiktoken`).
+
 ## [v2.4.0](https://github.com/SwiftSeal/resistify/releases/tag/v2.4.0) - 2026-07-22
 
 * Revert NLRexpress AGAIN back to jackhmmer subprocess calls. pyhmmer performance can't seem to match this method, so hmmer binary required as a dependency, again.
