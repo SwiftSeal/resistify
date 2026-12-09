@@ -1,8 +1,4 @@
 import sys
-import re
-import shutil
-import subprocess
-import tempfile
 import warnings
 import numpy as np
 import pickle
@@ -66,11 +62,6 @@ MOTIF_MODELS = {
     "bDaD1": "MLP_TIR_bD-aD1.pkl",
 }
 
-# Trailing "-i<N>" suffix that jackhmmer appends to HMM names in checkpoint files
-# after the first iteration (e.g. "-i1" after iteration 1).
-_ITERATION_SUFFIX = re.compile(r"-i\d+$")
-
-
 def _load_models(search_type: str):
     candidates = (
         MOTIF_MODELS
@@ -88,37 +79,32 @@ def _load_models(search_type: str):
 
 
 _worker_models: dict[str, object] | None = None
-_worker_db_path: str | None = None
+_worker_alphabet: pyhmmer.easel.Alphabet | None = None
+_worker_database: pyhmmer.easel.DigitalSequenceBlock | None = None
+_worker_builder: pyhmmer.plan7.Builder | None = None
+_worker_pipeline: pyhmmer.plan7.Pipeline | None = None
 
 
 def _init_worker(search_type: str, db_path: str):
-    # Load the sklearn models once per worker process rather than once per task.
-    # Cap BLAS threads for the lifetime of this worker process (not just while
-    # loading models) - otherwise every predict_proba() call defaults to
-    # spinning up one BLAS thread per logical CPU, and with `threads` worker
-    # processes doing that concurrently you get threads^2 OS threads fighting
-    # over the machine's real cores.
-    global _worker_models, _worker_db_path
+    # Initialize per-worker state once: cap BLAS threads for the worker's
+    # lifetime (avoiding threads^2 oversubscription across processes), load
+    # sklearn models, digitize the NLRexpress reference database into RAM, and
+    # create reusable pyhmmer Builder/Pipeline instances.
+    global _worker_models, _worker_alphabet, _worker_database
+    global _worker_builder, _worker_pipeline
     threadpoolctl.threadpool_limits(limits=1)
     _worker_models = _load_models(search_type)
-    _worker_db_path = db_path
-
-
-def _read_hmm_checkpoint(path: str) -> dict[str, "pyhmmer.plan7.HMM"]:
-    """
-    Read a jackhmmer --chkhmm checkpoint file (a plain concatenation of HMMER3
-    HMMs, one per query) using pyhmmer's own parser rather than a hand-rolled
-    text parser, keyed by query name with any "-i<N>" iteration suffix stripped.
-    """
-    hmms = {}
-    if not os.path.exists(path):
-        return hmms
-    with pyhmmer.plan7.HMMFile(path) as f:
-        for hmm in f:
-            name = hmm.name.decode() if isinstance(hmm.name, bytes) else hmm.name
-            name = _ITERATION_SUFFIX.sub("", name)
-            hmms[name] = hmm
-    return hmms
+    _worker_alphabet = pyhmmer.easel.Alphabet.amino()
+    with pyhmmer.easel.SequenceFile(
+        db_path, digital=True, alphabet=_worker_alphabet
+    ) as f:
+        _worker_database = f.read_block()
+    _worker_builder = pyhmmer.plan7.Builder(
+        _worker_alphabet, seed=42, architecture="hand"
+    )
+    _worker_pipeline = pyhmmer.plan7.Pipeline(
+        _worker_alphabet, E=1e-5, domE=1e-5, incE=1e-3, incdomE=1e-3
+    )
 
 
 def _predict_motifs_batch(
@@ -178,63 +164,50 @@ def _search_and_classify_chunk(
     chunk: list[tuple[str, str]],
 ) -> list[tuple[str, list[Annotation]]]:
     """
-    Run jackhmmer as a subprocess against a chunk of query sequences in one
-    invocation, read back the resulting checkpoint HMMs, and classify motifs
-    for the whole chunk. Runs entirely in a worker process, so it naturally
-    overlaps with other chunks being searched/classified in sibling workers.
+    Compute iteration-1 and iteration-2 jackhmmer HMM match emissions directly
+    via pyhmmer.plan7 in a single-threaded worker process, then classify motifs
+    for the chunk.
+
+    Because NLRexpress only needs the iteration-1 single-sequence HMM (`hmm1`)
+    and the iteration-2 MSA HMM built from iteration 1's hits (`hmm2`), we stop
+    right after `build_msa` and skip the entire second database search and
+    second MSA construction (which `jackhmmer -N 2` and `pyhmmer.jackhmmer`
+    otherwise run and discard). Running inside separate worker processes also
+    avoids GIL contention in `TopHits.to_msa()` and pyhmmer's threaded
+    dispatcher.
     """
-    seq_ids = [seq_id for seq_id, _ in chunk]
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        fasta_path = os.path.join(tmp_dir, "query.fa")
-        with open(fasta_path, "w") as f:
-            for seq_id, sequence in chunk:
-                f.write(f">{seq_id}\n{sequence}\n")
-
-        chk_prefix = os.path.join(tmp_dir, "chk")
-        cmd = [
-            "jackhmmer",
-            "--noali",
-            "-N",
-            "2",
-            "--cpu",
-            "1",
-            "-E",
-            "1e-5",
-            "--domE",
-            "1e-5",
-            "--chkhmm",
-            chk_prefix,
-            fasta_path,
-            _worker_db_path,
-        ]
-
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-        except FileNotFoundError:
-            raise RuntimeError(
-                "The 'jackhmmer' executable could not be found. NLRexpress "
-                "requires HMMER (http://hmmer.org) to be installed and on PATH."
-            )
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"jackhmmer failed on a chunk of {len(chunk)} sequences "
-                f"(starting with {seq_ids[0]!r}): {proc.stderr.strip()}"
-            )
-
-        iteration_1 = _read_hmm_checkpoint(f"{chk_prefix}-1.hmm")
-        iteration_2 = _read_hmm_checkpoint(f"{chk_prefix}-2.hmm")
+    alphabet = _worker_alphabet
+    database = _worker_database
+    builder = _worker_builder
+    pipeline = _worker_pipeline
 
     batch: list[tuple[str, np.ndarray]] = []
-    for seq_id in seq_ids:
-        hmm1 = iteration_1.get(seq_id)
-        if hmm1 is None:
-            logger.warning(
-                f"jackhmmer produced no checkpoint HMM for {seq_id} - skipping."
-            )
-            continue
-        hmm2 = iteration_2.get(seq_id, hmm1)
+    for seq_id, sequence in chunk:
+        query = pyhmmer.easel.TextSequence(
+            name=seq_id.encode(), sequence=sequence
+        ).digitize(alphabet)
+
+        try:
+            hmm1, _, opt1 = builder.build(query, pipeline.background)
+            hits1 = pipeline.search_hmm(opt1, database)
+            n_new = hits1.compare_ranking(pyhmmer.easel.KeyHash())
+            if n_new > 0:
+                msa1 = hits1.to_msa(
+                    alphabet,
+                    sequences=[query],
+                    traces=[pyhmmer.plan7.Trace.from_sequence(query)],
+                    all_consensus_cols=True,
+                    digitize=True,
+                )
+                if len(msa1.sequences) > 1:
+                    msa1.name = f"{query.name}-i1"
+                    hmm2, _, _ = builder.build_msa(msa1, pipeline.background)
+                else:
+                    hmm2 = hmm1
+            else:
+                hmm2 = hmm1
+        finally:
+            pipeline.clear()
 
         mat1 = -np.log(np.array(hmm1.match_emissions) + 1e-8)
         mat2 = -np.log(np.array(hmm2.match_emissions) + 1e-8)
@@ -244,26 +217,50 @@ def _search_and_classify_chunk(
     return _predict_motifs_batch(batch)
 
 
-def _chunk_size_for(n_proteins: int, threads: int) -> int:
-    # Aim for a handful of chunks per worker so the process pool load-balances
-    # well, while keeping per-chunk jackhmmer invocations large enough to
-    # amortize subprocess startup and database-loading overhead.
-    return max(1, min(20, n_proteins // max(1, threads * 8)))
+def _make_chunks(
+    items: list[tuple[str, str]],
+    threads: int,
+    max_residues: int = 1000,
+) -> list[list[tuple[str, str]]]:
+    """
+    Group proteins into length-bounded chunks in longest-first order (LPT
+    scheduling). Long proteins (>= max_residues) get their own single-sequence
+    tasks so giant sequences are never stacked onto one worker, while shorter
+    proteins batch together to amortize sklearn predict_proba() and IPC
+    overhead.
+    """
+    sorted_items = sorted(items, key=lambda x: len(x[1]), reverse=True)
+    max_seqs = max(1, min(16, len(sorted_items) // max(1, threads * 8)))
+
+    chunks: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    current_residues = 0
+
+    for item in sorted_items:
+        seq_len = len(item[1])
+        if current and (
+            len(current) >= max_seqs or current_residues + seq_len > max_residues
+        ):
+            chunks.append(current)
+            current = []
+            current_residues = 0
+        current.append(item)
+        current_residues += seq_len
+
+    if current:
+        chunks.append(current)
+
+    return chunks
 
 
 def nlrexpress(proteins: dict[str, Protein], threads: int, search_type: str = "all"):
-    if shutil.which("jackhmmer") is None:
-        logger.critical(
-            "The 'jackhmmer' executable was not found on PATH. NLRexpress "
-            "requires HMMER (http://hmmer.org) to be installed."
-        )
-        sys.exit(1)
+    if not proteins:
+        return proteins
 
     db_path = os.path.join(os.path.dirname(__file__), "data", "nlrexpress.fasta")
 
     items = [(protein.id, protein.sequence) for protein in proteins.values()]
-    chunk_size = _chunk_size_for(len(items), threads)
-    chunks = [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
+    chunks = _make_chunks(items, threads)
 
     logger.info("Running NLRexpress...")
 
@@ -272,7 +269,7 @@ def nlrexpress(proteins: dict[str, Protein], threads: int, search_type: str = "a
     )
 
     with ProcessPoolExecutor(
-        max_workers=threads,
+        max_workers=min(threads, len(chunks)),
         initializer=_init_worker,
         initargs=(search_type, db_path),
         mp_context=multiprocessing.get_context("spawn"),

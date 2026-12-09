@@ -42,6 +42,12 @@ def parse_fasta(file_path: Path, sort: bool = True) -> dict[str, Protein]:
             )
             continue
 
+        if len(seq) > 100_000:
+            logger.warning(
+                f"{id} exceeds HMMER's 100,000 residue limit ({len(seq)} aa) and will be skipped."
+            )
+            continue
+
         proteins[id] = Protein(id, seq)
 
     # Sort by largest first
